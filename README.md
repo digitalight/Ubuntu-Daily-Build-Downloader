@@ -18,10 +18,22 @@ Before running getiso. Copy or rename ```settings-example.conf``` to ```settings
 
 For different versions and arch edit the following lines in your ```settings.conf```:
 ```
-SERIES="groovy"
+SERIES="tenacious"
 TYPE="desktop"
 ARCH="amd64"
 ```
+
+### Supported series
+
+| Codename    | Version   | Status      |
+|-------------|-----------|-------------|
+| `tenacious` | 27.04     | Development |
+| `stonking`  | 26.10     | Supported   |
+| `resolute`  | 26.04 LTS | Supported   |
+| `noble`     | 24.04 LTS | Supported   |
+| `jammy`     | 22.04 LTS | Supported (only the `ubuntu` flavour, as `amd64+intel-iot`) |
+
+Not every flavour has a daily build for every series. Missing builds are skipped.
 
 ## Usage
 
@@ -37,9 +49,18 @@ Rather than downloading all of the flavour you can  add the flavour name to down
 ```
 to download only the ubuntu and kubuntu flavours.
 
+### Select series
+
+Override the `SERIES` in `settings.conf` for one run with `--series` (or `-s`):
+```
+./getiso.sh --series resolute ubuntu kubuntu
+```
+
+Use `./getiso.sh --list` to list the supported series.
+
 ### Info
 
-To compare what version you have locally downloaded and what is avaliable on cdimages server. Use `./getiso.sh --info`
+To compare what version you have locally downloaded and what is avaliable on cdimages server. Use `./getiso.sh --info` (can be combined with `--series`)
 
 ### copy2usb
 
