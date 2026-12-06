@@ -1,36 +1,375 @@
 #!/bin/bash
-if [ ! -f settings.conf ]; then
-echo "No settings.conf found! Look at settings-example.conf for instructions."
-else
-source settings.conf
+#
+# copy2usb - copy downloaded daily ISOs to a multiboot USB drive
+#
+# Designed for Ventoy (https://www.ventoy.net): Ventoy boots any ISO file
+# that is on the drive, so keeping the drive up to date is just a case of
+# copying the newest ISOs over and removing the old ones. Also works with
+# Easy2Boot (which uses Ventoy) or any folder you point it at.
+#
+# Usage: ./copy2usb [options] [flavour|series ...]
+#   See ./copy2usb --help
+
+DEST=""
+USB_DIR=""
+USB_SUBDIR="ubuntu-dailys"
+E2B_DRIVE=""
+
+if [ -f settings.conf ]; then
+	source settings.conf
 fi
 
-function copy2usb() {
-	# Error handling if known flavour
-	if [[ ! "${FLAVOURS[@]}" =~ "$1" ]]; then
-    echo "ERROR: $1 does not exit"
-    return
-	fi
-    echo $1
-    # get modified date of file
-    m=$(eval "stat -c %y $DEST$1/$SERIES-$TYPE-$ARCH.iso")
-    # get first 10 characters of date YYYY-MM-DD put it into $m
-    m=${m:0:10}
-    echo Copying $1-$SERIES\_$m ...
-	rsync --progress -tuc $DEST$1/$SERIES-$TYPE-$ARCH.iso $E2B_DRIVE/$1-$SERIES\_$m.iso
+DRY_RUN=0
+ASSUME_YES=0
+SELECT_ALL=0
+KEEP_OLD=0
+PRUNE=0
+STATUS_ONLY=0
+FILTERS=()
+
+function usage() {
+	cat << EOF
+Usage: ./copy2usb [options] [flavour|series ...]
+
+Copies ISOs downloaded by getiso.sh to a multiboot (Ventoy) USB drive.
+Copies are named <flavour>-<series>-<type>-<arch>_<date>.iso and older
+copies of the same build are removed from the drive once the new one is on it.
+
+With no flavour/series given you get a menu to pick ISOs from.
+Give flavours and/or series to choose without a menu, e.g.:
+  ./copy2usb kubuntu ubuntu          kubuntu and ubuntu, every series
+  ./copy2usb resolute                every flavour, resolute only
+  ./copy2usb ubuntu tenacious noble  ubuntu, tenacious and noble only
+
+Options:
+  -a, --all        Copy every downloaded ISO
+  -s, --status     Show what is downloaded and what is on the drive, then exit
+  -d, --dir DIR    Folder on the USB drive to copy to (overrides USB_DIR)
+  -p, --prune      Remove daily ISOs from the drive that you didn't select
+  -k, --keep-old   Keep older copies of an ISO on the drive
+  -n, --dry-run    Show what would happen without changing anything
+  -y, --yes        Don't ask for confirmation
+  -h, --help       Show this help
+
+Where it copies to (first one found):
+  1. --dir, or USB_DIR in settings.conf
+  2. E2B_DRIVE in settings.conf, if that folder exists
+  3. A mounted drive labelled "Ventoy" or "EASY2BOOT", in folder USB_SUBDIR
+     (default: $USB_SUBDIR)
+EOF
 }
 
-# all flavours
-if [ $# == 0 ]
-	then
-	for d in "${FLAVOURS[@]}";
-	do
-		copy2usb $d
+while [ $# -gt 0 ]; do
+	case "$1" in
+		-a|--all) SELECT_ALL=1 ;;
+		-s|--status) STATUS_ONLY=1 ;;
+		-d|--dir) USB_DIR="$2"; shift ;;
+		-p|--prune) PRUNE=1 ;;
+		-k|--keep-old) KEEP_OLD=1 ;;
+		-n|--dry-run) DRY_RUN=1 ;;
+		-y|--yes) ASSUME_YES=1 ;;
+		-h|--help) usage; exit ;;
+		-*) echo "Unknown option: $1"; usage; exit 1 ;;
+		*) FILTERS+=("$1") ;;
+	esac
+	shift
+done
+
+# Run a command, or just print it with --dry-run
+function run() {
+	if [ $DRY_RUN = 1 ]; then
+		echo "  [dry-run] $*"
+	else
+		"$@"
+	fi
+}
+
+# rsync shows progress; plain cp works if rsync isn't installed
+function copy_file() {
+	if command -v rsync > /dev/null; then
+		rsync -t --modify-window=2 --progress "$1" "$2"
+	else
+		cp --preserve=timestamps "$1" "$2"
+	fi
+}
+
+function confirm() {
+	[ $ASSUME_YES = 1 ] && return 0
+	read -r -p "$1 [y/N] " answer
+	[[ "$answer" =~ ^[Yy] ]]
+}
+
+function human() {
+	numfmt --to=iec --suffix=B "$1" 2> /dev/null || echo "$1 bytes"
+}
+
+# Find the mount point of a filesystem by its label
+function mount_by_label() {
+	local target
+	target=$(findmnt -rn -S "LABEL=$1" -o TARGET 2> /dev/null | head -n1)
+	# findmnt escapes spaces etc. as \x20
+	[ -n "$target" ] && printf '%b\n' "$target"
+}
+
+function find_usb_dir() {
+	if [ -n "$USB_DIR" ]; then
+		echo "$USB_DIR"
+		return
+	fi
+	if [ -n "$E2B_DRIVE" ] && [ -d "$E2B_DRIVE" ]; then
+		echo "$E2B_DRIVE"
+		return
+	fi
+	local label mnt
+	for label in Ventoy VENTOY EASY2BOOT; do
+		mnt=$(mount_by_label "$label")
+		if [ -n "$mnt" ]; then
+			echo "$mnt/$USB_SUBDIR"
+			return
+		fi
+	done
+}
+
+# ---------------------------------------------------------------------------
+# Find downloaded ISOs: $DEST<flavour>/<series>-<type>-<arch>.iso
+# ---------------------------------------------------------------------------
+ISOS=()      # full path to each local ISO
+NAMES=()     # name it gets on the USB drive (without date)
+FLAVOUR=()
+SERIES_OF=()
+
+shopt -s nullglob
+for iso in "${DEST}"*/*.iso; do
+	flavour=$(basename "$(dirname "$iso")")
+	file=$(basename "$iso" .iso)
+	ISOS+=("$iso")
+	FLAVOUR+=("$flavour")
+	SERIES_OF+=("${file%%-*}")
+	NAMES+=("$flavour-$file")
+done
+
+if [ ${#ISOS[@]} = 0 ]; then
+	echo "No ISOs found in '${DEST:-.}'. Download some with ./getiso.sh first."
+	exit 1
+fi
+
+TARGET=$(find_usb_dir)
+if [ -z "$TARGET" ]; then
+	echo "Couldn't find a USB drive to copy to."
+	echo "Plug in a Ventoy drive (and mount it), or set USB_DIR in settings.conf, or use --dir."
+	exit 1
+fi
+TARGET="${TARGET%/}"
+
+# Date of a local ISO (YYYY-MM-DD) - zsync sets it to the build's date
+function iso_date() {
+	date -r "$1" +%F
+}
+
+function target_name() {
+	echo "${NAMES[$1]}_$(iso_date "${ISOS[$1]}").iso"
+}
+
+# Copies of an ISO already on the drive (any date), plus names used by the
+# old copy2usb (<flavour>-<series>_<date>.iso)
+function existing_copies() {
+	local i=$1
+	for f in "$TARGET/${NAMES[$i]}"_*.iso "$TARGET/${FLAVOUR[$i]}-${SERIES_OF[$i]}"_????-??-??.iso; do
+		[ -f "$f" ] && echo "$f"
+	done | sort -u
+}
+
+# up to date / outdated / not on drive
+function usb_status() {
+	local i=$1 want
+	want="$TARGET/$(target_name "$i")"
+	if [ -f "$want" ] && [ "$(stat -c %s "$want")" = "$(stat -c %s "${ISOS[$i]}")" ]; then
+		echo "up to date"
+	elif [ -n "$(existing_copies "$i")" ]; then
+		echo "outdated"
+	else
+		echo "not on drive"
+	fi
+}
+
+if [ $STATUS_ONLY = 1 ]; then
+	echo "Drive folder: $TARGET"
+	printf "%-40s %-10s %8s  %s\n" "ISO" "Date" "Size" "On drive"
+	for i in "${!ISOS[@]}"; do
+		printf "%-40s %-10s %8s  %s\n" "${NAMES[$i]}" "$(iso_date "${ISOS[$i]}")" \
+			"$(human "$(stat -c %s "${ISOS[$i]}")")" "$(usb_status "$i")"
+	done
+	exit
+fi
+
+# ---------------------------------------------------------------------------
+# Choose which ISOs to copy
+# ---------------------------------------------------------------------------
+SELECTED=()
+
+if [ $SELECT_ALL = 1 ]; then
+	SELECTED=("${!ISOS[@]}")
+elif [ ${#FILTERS[@]} -gt 0 ]; then
+	# Split filters into series and flavours: match any flavour AND any series
+	want_flavours=()
+	want_series=()
+	for f in "${FILTERS[@]}"; do
+		if [[ " ${SERIES_OF[*]} " =~ " $f " ]]; then
+			want_series+=("$f")
+		elif [[ " ${FLAVOUR[*]} " =~ " $f " ]]; then
+			want_flavours+=("$f")
+		else
+			echo "WARNING: nothing downloaded for '$f'"
+		fi
+	done
+	for i in "${!ISOS[@]}"; do
+		if [ ${#want_flavours[@]} -gt 0 ] && [[ ! " ${want_flavours[*]} " =~ " ${FLAVOUR[$i]} " ]]; then continue; fi
+		if [ ${#want_series[@]} -gt 0 ] && [[ ! " ${want_series[*]} " =~ " ${SERIES_OF[$i]} " ]]; then continue; fi
+		SELECTED+=("$i")
+	done
+elif command -v whiptail > /dev/null; then
+	# Menu. ISOs that are on the drive but outdated are ticked to start with.
+	items=()
+	for i in "${!ISOS[@]}"; do
+		status=$(usb_status "$i")
+		on=OFF
+		[ "$status" = "outdated" ] && on=ON
+		items+=("$i" "${NAMES[$i]}  $(iso_date "${ISOS[$i]}")  [$status]" "$on")
+	done
+	choice=$(whiptail --title "copy2usb" --checklist \
+		"Choose ISOs to copy to $TARGET\n(space to select, enter to confirm)" \
+		22 90 14 "${items[@]}" 3>&1 1>&2 2>&3) || exit 1
+	eval "SELECTED=($choice)"
+else
+	echo "Downloaded ISOs:"
+	for i in "${!ISOS[@]}"; do
+		printf "  %2d) %-40s %s  [%s]\n" $((i + 1)) "${NAMES[$i]}" "$(iso_date "${ISOS[$i]}")" "$(usb_status "$i")"
+	done
+	read -r -p "Numbers to copy (e.g. 1 3 4, or 'a' for all): " answer
+	if [ "$answer" = "a" ]; then
+		SELECTED=("${!ISOS[@]}")
+	else
+		for n in $answer; do
+			if [[ "$n" =~ ^[0-9]+$ ]] && [ "$n" -ge 1 ] && [ "$n" -le ${#ISOS[@]} ]; then
+				SELECTED+=($((n - 1)))
+			else
+				echo "Ignoring '$n'"
+			fi
+		done
+	fi
+fi
+
+if [ ${#SELECTED[@]} = 0 ]; then
+	echo "Nothing selected."
+	exit
+fi
+
+# ---------------------------------------------------------------------------
+# Plan: what to copy, what to delete, and is there room?
+# ---------------------------------------------------------------------------
+TO_COPY=()
+TO_DELETE=()
+REPLACED=()  # incomplete copies with the same name, overwritten by the copy
+need=0
+reclaim=0
+
+for i in "${SELECTED[@]}"; do
+	want="$TARGET/$(target_name "$i")"
+	if [ "$(usb_status "$i")" != "up to date" ]; then
+		TO_COPY+=("$i")
+		need=$((need + $(stat -c %s "${ISOS[$i]}")))
+	fi
+	if [ $KEEP_OLD = 0 ]; then
+		while read -r old; do
+			# A same-named file gets overwritten by the new copy, not deleted
+			[ -z "$old" ] || [ "$old" = "$want" ] && continue
+			TO_DELETE+=("$old")
+			reclaim=$((reclaim + $(stat -c %s "$old")))
+		done <<< "$(existing_copies "$i")"
+	fi
+	if [[ " ${TO_COPY[*]} " =~ " $i " ]] && [ -f "$want" ]; then
+		REPLACED+=("$want")
+		reclaim=$((reclaim + $(stat -c %s "$want")))
+	fi
+done
+
+if [ $PRUNE = 1 ]; then
+	keep=()
+	for i in "${SELECTED[@]}"; do keep+=("$TARGET/$(target_name "$i")"); done
+	# Only daily ISOs named by this script (<name>_YYYY-MM-DD.iso), so other
+	# ISOs you keep in the same folder are left alone
+	for f in "$TARGET"/*_????-??-??.iso; do
+		[[ " ${keep[*]} " =~ " $f " ]] && continue
+		[[ " ${REPLACED[*]} " =~ " $f " ]] && continue
+		[[ " ${TO_DELETE[*]} " =~ " $f " ]] && continue
+		TO_DELETE+=("$f")
+		reclaim=$((reclaim + $(stat -c %s "$f")))
 	done
 fi
 
-# select flavours 
-while [ $# -gt 0 ]; do
-	copy2usb $1
-	shift;
+if [ ${#TO_COPY[@]} = 0 ] && [ ${#TO_DELETE[@]} = 0 ]; then
+	echo "Everything selected is already up to date on $TARGET"
+	exit
+fi
+
+echo "Drive folder: $TARGET"
+for i in "${TO_COPY[@]}"; do
+	echo "  copy    $(target_name "$i")  ($(human "$(stat -c %s "${ISOS[$i]}")"))"
 done
+for f in "${TO_DELETE[@]}"; do
+	echo "  delete  $(basename "$f")"
+done
+
+if [ $DRY_RUN = 0 ]; then
+	mkdir -p "$TARGET" || exit 1
+fi
+free=$need
+if [ -d "$TARGET" ]; then
+	free=$(df --output=avail -B1 "$TARGET" | tail -n1)
+	echo "Needs $(human "$need"), $(human "$free") free, $(human "$reclaim") freed by deletes"
+	if [ "$need" -gt $((free + reclaim)) ]; then
+		echo "ERROR: not enough space on the drive. Select fewer ISOs or use --prune."
+		exit 1
+	fi
+fi
+
+confirm "Go ahead?" || exit 1
+
+# If there isn't room to copy before deleting, delete old copies first
+if [ "$need" -gt "$free" ]; then
+	echo "Not enough room to keep old copies while copying, deleting them first."
+	for f in "${TO_DELETE[@]}" "${REPLACED[@]}"; do run rm -f "$f"; done
+	TO_DELETE=()
+fi
+
+# ---------------------------------------------------------------------------
+# Copy. Each ISO is copied to a .part file and renamed when complete, so a
+# half-copied ISO never shows up in the boot menu.
+# ---------------------------------------------------------------------------
+failed=0
+for i in "${TO_COPY[@]}"; do
+	name=$(target_name "$i")
+	echo "Copying $name ..."
+	if run copy_file "${ISOS[$i]}" "$TARGET/$name.part" &&
+		run mv -f "$TARGET/$name.part" "$TARGET/$name"; then
+		:
+	else
+		echo "ERROR: failed to copy $name"
+		run rm -f "$TARGET/$name.part"
+		failed=1
+	fi
+done
+
+if [ $failed = 0 ]; then
+	for f in "${TO_DELETE[@]}"; do
+		echo "Deleting $(basename "$f")"
+		run rm -f "$f"
+	done
+else
+	echo "Not deleting old copies because a copy failed."
+fi
+
+echo "Flushing writes to the drive (can take a while) ..."
+run sync -f "$TARGET"
+[ $failed = 0 ] && echo "Done. Safe to remove the drive once it's unmounted."
+exit $failed
